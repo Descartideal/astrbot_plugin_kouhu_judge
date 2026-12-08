@@ -29,7 +29,7 @@ async def test_heavy_requires_own_failure_and_rejudges(setup_game, first_verdict
     result = await game.execute(player, heavy, 'review')
     assert result.text.startswith('WA')
     assert mock.calls[-1][1]['current_submission'] == 'guess'
-    assert mock.options[-1] == {'reasoning_effort': 'low'}
+    assert mock.options[-1] == {'reasoning_effort': 'medium'}
     assert mock.options[-2] == {}  # Extraction is still ordinary mode.
     calls = len(mock.calls)
     await game.execute(player, heavy, 'review')

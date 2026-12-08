@@ -14,6 +14,10 @@ def plugin(tmp_path,monkeypatch,config):
         def __init__(self,context):self.context=context
     class At:
         def __init__(self,qq):self.qq=qq
+    class Node:
+        def __init__(self,content,*,uin,name):self.content=content;self.uin=uin;self.name=name
+    class Nodes:
+        def __init__(self,nodes):self.nodes=nodes
     class E(Flag):
         GROUP_MESSAGE=auto();PRIVATE_MESSAGE=auto()
     class CustomFilter:
@@ -24,7 +28,7 @@ def plugin(tmp_path,monkeypatch,config):
     api=types.ModuleType('astrbot.api');api.AstrBotConfig=dict;api.logger=types.SimpleNamespace(warning=lambda *a:None,error=lambda *a:None)
     events=types.ModuleType('astrbot.api.event');events.AstrMessageEvent=object;events.filter=types.SimpleNamespace(EventMessageType=E,event_message_type=decorate,CustomFilter=CustomFilter,custom_filter=decorate)
     star=types.ModuleType('astrbot.api.star');star.Context=object;star.Star=Star;star.StarTools=types.SimpleNamespace(get_data_dir=lambda name:tmp_path/name)
-    components=types.ModuleType('astrbot.api.message_components');components.At=At
+    components=types.ModuleType('astrbot.api.message_components');components.At=At;components.Node=Node;components.Nodes=Nodes
     for key,value in {'astrbot':types.ModuleType('astrbot'),'astrbot.api':api,'astrbot.api.event':events,'astrbot.api.star':star,'astrbot.api.message_components':components}.items():monkeypatch.setitem(sys.modules,key,value)
     name='astrbot_plugin_kouhu_judge.main';sys.modules.pop(name,None)
     module=importlib.import_module(name)
@@ -49,6 +53,7 @@ class Event:
         self.message_obj=types.SimpleNamespace(message_id=mid)
         self.unified_msg_origin=f'qq:GroupMessage:{group}'
     def get_platform_id(self):return 'qq'
+    def get_platform_name(self):return 'aiocqhttp'
     def get_sender_id(self):return self.uid
     def get_group_id(self):return self.group
     def get_sender_name(self):return 'Player '+self.uid

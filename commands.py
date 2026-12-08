@@ -60,10 +60,24 @@ def parse(text, *, bare=False, generic=False, direct_code=False):
     if not m:
         return None
     name, arg = m[1].lower(), (m[2] or '').strip()
-    if name not in {'new','cur','cue','submit','late','clear','giveup','ping','ranklist','help','recalculate','refresh','importbank','sync','setdefault','bankstatus'}:
+    if name == '申诉':
+        if not arg:
+            raise GameError('用法：/申诉 理由，针对本人在本房间最近一次判定。')
+        return Command(name, arg)
+    if name not in {'new','cur','cue','submit','late','log','clear','giveup','ping','ranklist','help','recalculate','refresh','importbank','sync','setdefault','bankstatus'}:
         return None
-    if name in {'ping','help','clear'} and not generic:
+    if name in {'ping','help','clear'} and not generic and not (name == 'help' and arg.lower() == 'all'):
         return None
+    if name == 'help':
+        if arg and arg.lower() != 'all':
+            raise GameError('用法：help 或 help all。')
+        return Command(name, arg.lower())
+    if name == 'log':
+        if arg.lower() == 'all':
+            return Command(name, 'all')
+        if arg and not re.fullmatch(r'[1-9][0-9]{0,8}', arg):
+            raise GameError('用法：log [页码|all]，页码为正整数；log 2 翻页，log all 查看全部。')
+        return Command(name, arg)
     if name == 'submit':
         parts = arg.split(None, 1)
         if parts and parts[0].lower() == 'heavy':

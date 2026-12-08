@@ -90,6 +90,11 @@
     "type": "string",
     "default": ""
   },
+  "api_fallback_proxies": {
+    "description": "独立 API 建连失败时按顺序使用的备用代理地址",
+    "type": "list",
+    "default": []
+  },
   "api_max_output_tokens": {
     "description": "判题输出上限（含推理 token），默认 2048，可按需要增加",
     "type": "int",

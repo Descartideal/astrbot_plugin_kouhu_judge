@@ -78,7 +78,7 @@ async def test_single_request_and_minimal_payload(config,problem):
     result=await JudgeService(LLMClient(generate,config),config).judge(problem,'sum each a_i in O(n)',[{'content':'first idea','verdict':'WA','feedback':'secret feedback'}])
     assert result.verdict=='AC' and len(calls)==1
     assert set(calls[0]['problem'])=={'problem_id','statement','constraints','input_spec','output_spec','samples','time_limit','memory_limit'}
-    assert calls[0]['history']==[{'content':'first idea'}]
+    assert calls[0]['history']==[{'content':'first idea','previous_response':'secret feedback'}]
 
 
 async def test_dedicated_api_request_and_secret_redaction(config):
@@ -102,6 +102,73 @@ async def test_missing_dedicated_key_never_falls_back(config):
     try:
         with pytest.raises(LLMFailure,match='专用 API'):await api.generate('','')
     finally:await api.close()
+
+
+@pytest.mark.parametrize(('error', 'failures', 'expected_calls'), [
+    (httpx.ConnectError, 2, 3),
+    (httpx.ConnectError, 4, 3),
+    (httpx.ReadError, 1, 1),
+])
+async def test_dedicated_api_retries_only_connection_errors(config, error, failures, expected_calls):
+    config.api_key = 'test-key'
+    attempts = []
+
+    def handler(request):
+        attempts.append(request.content)
+        if len(attempts) <= failures:
+            raise error('test failure', request=request)
+        return httpx.Response(200, json={'choices': [{'message': {'content': 'OK'}}]})
+
+    api = DedicatedJudgeAPI(config, httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    try:
+        if failures < expected_calls:
+            assert await api.generate('rules', 'answer') == 'OK'
+        else:
+            with pytest.raises(LLMFailure):
+                await api.generate('rules', 'answer')
+        assert len(attempts) == expected_calls
+        assert len(set(attempts)) == 1
+    finally:
+        await api.close()
+
+
+@pytest.mark.parametrize(('failure', 'both_routes_fail_once'), [
+    (httpx.ConnectError, False),
+    (httpx.ConnectTimeout, False),
+    (httpx.ReadError, False),
+    (httpx.ConnectError, True),
+])
+async def test_dedicated_api_switches_to_distinct_proxy(monkeypatch, failure, both_routes_fail_once):
+    primary = 'http://127.0.0.1:7897'
+    backup = 'http://127.0.0.1:17902'
+    config = Config.from_mapping({
+        'api_key': 'test-key', 'api_proxy': primary,
+        'api_fallback_proxies': [primary, backup, backup],
+    })
+    attempts = []
+    make_client = httpx.AsyncClient
+
+    def client_for_proxy(*, proxy, **options):
+        def handler(request):
+            attempts.append(proxy)
+            if proxy == primary or both_routes_fail_once and attempts.count(backup) == 1:
+                raise failure('test failure', request=request)
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'OK'}}]})
+
+        return make_client(transport=httpx.MockTransport(handler), **options)
+
+    monkeypatch.setattr(httpx, 'AsyncClient', client_for_proxy)
+    api = DedicatedJudgeAPI(config)
+    try:
+        if failure is httpx.ReadError:
+            with pytest.raises(LLMFailure):
+                await api.generate('rules', 'answer')
+            assert attempts == [primary]
+        else:
+            assert await api.generate('rules', 'answer') == 'OK'
+            assert attempts == [primary, backup] * (2 if both_routes_fail_once else 1)
+    finally:
+        await api.close()
 
 
 @pytest.mark.parametrize('status',[401,429,500])

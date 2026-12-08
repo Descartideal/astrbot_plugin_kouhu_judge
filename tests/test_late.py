@@ -79,7 +79,7 @@ async def test_v3_migration_and_late_restart(setup_game,problem):
  await db.run(lambda c:c.execute('DROP TABLE late_submissions'),True)
  await db.run(lambda c:c.execute('PRAGMA user_version=3'),True)
  restored=Database(db.path,g.c);await restored.initialize()
- assert await restored.run(lambda c:c.execute('PRAGMA user_version').fetchone()[0])==5
+ assert await restored.run(lambda c:c.execute('PRAGMA user_version').fetchone()[0])==6
  await g.execute(a,parse('/giveup'))
  await g.execute(a,parse('/late CF1842H sum each a_i in O(n)'),'persist')
  await restored.initialize()

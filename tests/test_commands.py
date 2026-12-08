@@ -46,8 +46,8 @@ def test_whitelist(config):
     assert config.allowed(Identity('qq','A','123'))
     assert not config.allowed(Identity('other','A','123'))
     assert not config.allowed(Identity('qq','A','999'))
-    config.enabled_groups.append('qq:GroupMessage:10001')
-    assert config.allowed(Identity('qq','A','10001'))
+    config.enabled_groups.append('qq:GroupMessage:100000001')
+    assert config.allowed(Identity('qq','A','100000001'))
 
 
 def test_namespaces():

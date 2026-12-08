@@ -1,4 +1,5 @@
 """OpenAI Chat Completions compatible endpoints; no request bodies or secrets in logs."""
+import asyncio
 import logging
 from urllib.parse import urlsplit
 import httpx
@@ -8,9 +9,41 @@ log=logging.getLogger(__name__)
 
 class DedicatedJudgeAPI:
     def __init__(self,config,client=None):
-        self.c=config
-        self.client=client or httpx.AsyncClient(timeout=config.timeout,proxy=config.api_proxy or None,follow_redirects=False,trust_env=False)
-        self.legacy=False
+        self.c = config
+        self.legacy = False
+        timeout = config.timeout
+        if config.api_fallback_proxies:
+            timeout = httpx.Timeout(timeout, connect=min(timeout, 8))
+        self.clients = [client or httpx.AsyncClient(
+            timeout=timeout, proxy=config.api_proxy or None, follow_redirects=False, trust_env=False,
+        )]
+        self.clients.extend(
+            httpx.AsyncClient(timeout=timeout, proxy=proxy, follow_redirects=False, trust_env=False)
+            for proxy in config.api_fallback_proxies
+        )
+
+    async def _post_completion(self, url, body):
+        headers = {'Authorization': 'Bearer ' + self.c.api_key, 'Content-Type': 'application/json'}
+        # Only retry failed connections, before the request body has been sent.
+        if len(self.clients) > 1:
+            for round_number in (1, 2):
+                for index, client in enumerate(self.clients, 1):
+                    try:
+                        return await client.post(url, headers=headers, json=body)
+                    except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError) as error:
+                        if round_number == 2 and index == len(self.clients):
+                            raise
+                        log.warning('Kouhu judge API route %d connection failed (%s), pass %d',
+                                    index, type(error).__name__, round_number)
+                await asyncio.sleep(2)
+        for delay in (0.5, 1.5, None):
+            try:
+                return await self.clients[0].post(url, headers=headers, json=body)
+            except httpx.ConnectError:
+                if delay is None:
+                    raise
+                log.info('Kouhu judge API connection failed; retrying in %s s', delay)
+                await asyncio.sleep(delay)
 
     async def generate(self,system,prompt,provider='',umo='',*,max_output_tokens=None,reasoning_effort=None):
         if not self.c.api_key.strip():raise LLMFailure('未配置专用 API')
@@ -31,7 +64,7 @@ class DedicatedJudgeAPI:
                 body['reasoning_effort']=reasoning_effort
         try:
             for attempt in range(2):
-                r=await self.client.post(url,headers={'Authorization':'Bearer '+self.c.api_key,'Content-Type':'application/json'},json=body)
+                r=await self._post_completion(url, body)
                 if r.status_code in (400,422) and native and not self.legacy and attempt==0 and not reasoning_effort:
                     # Only negotiate request parameters on a rejected request, never on auth/rate errors.
                     self.legacy=True
@@ -51,4 +84,5 @@ class DedicatedJudgeAPI:
             log.warning('Kouhu judge API failure type=%s',type(e).__name__)
             raise LLMFailure('判题 API 请求失败，请检查地址、模型、密钥和网络。') from None
 
-    async def close(self):await self.client.aclose()
+    async def close(self):
+        await asyncio.gather(*(client.aclose() for client in self.clients))

@@ -76,11 +76,11 @@ async def test_future_db_version_rejected(tmp_path,config):
 async def test_v1_migration(tmp_path,config,problem):
     path=tmp_path/'v1.sqlite3'
     with sqlite3.connect(path) as c:
-        old=SCHEMA.replace(',problem_snapshot TEXT NOT NULL','').replace('user_version=5','user_version=1')
+        old=SCHEMA.replace(',problem_snapshot TEXT NOT NULL','').replace('user_version=6','user_version=1')
         c.executescript(old)
         c.execute('INSERT INTO problems VALUES(?,?,?,?,?,?,?,?,?,?,?)',(problem.problem_id,problem.platform,problem.title,2200,2200,problem.statement,problem.official_editorial,problem.editorial_url,'ready',0,problem.dump()))
         c.execute("INSERT INTO rooms VALUES('r','group','qq',?,1,0)",(problem.problem_id,))
         c.execute("INSERT INTO room_rounds(room_id,problem_id,generation,status,started_at) VALUES('r',?,1,'active',0)",(problem.problem_id,))
     db=Database(path,config);await db.initialize()
     row=await db.current('r');assert Problem.load(row['problem_snapshot']).statement==problem.statement
-    assert await db.run(lambda c:c.execute('PRAGMA user_version').fetchone()[0])==5
+    assert await db.run(lambda c:c.execute('PRAGMA user_version').fetchone()[0])==6

@@ -21,6 +21,7 @@ class Config:
     api_key: str = field(default='',repr=False)
     api_model: str = 'gpt-6.1-sol'
     api_proxy: str = ''
+    api_fallback_proxies: list[str] = field(default_factory=list, repr=False)
     api_max_output_tokens: int = 2048
     api_reasoning_effort: str = 'low'
     reuse_identical_submissions: bool = True
@@ -109,6 +110,14 @@ class Config:
             raise ValueError('Sol 推理强度无效')
         from urllib.parse import urlsplit
         obj.api_base_url=obj.api_base_url.strip();obj.api_model=obj.api_model.strip();obj.api_key=obj.api_key.strip();obj.api_proxy=obj.api_proxy.strip()
+        if not isinstance(obj.api_fallback_proxies, list) or any(
+            not isinstance(proxy, str) for proxy in obj.api_fallback_proxies
+        ):
+            raise ValueError('备用 API 代理须为地址列表')
+        obj.api_fallback_proxies = list(dict.fromkeys(
+            proxy for value in obj.api_fallback_proxies
+            if (proxy := value.strip()) and proxy != obj.api_proxy
+        ))
         endpoint=urlsplit(obj.api_base_url)
         if not endpoint.hostname or not (endpoint.scheme=='https' or endpoint.scheme=='http' and endpoint.hostname in ('127.0.0.1','localhost','::1')):
             raise ValueError('API 地址须用 HTTPS 或本机回环 HTTP')

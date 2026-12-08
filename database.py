@@ -5,6 +5,7 @@ import sqlite3
 import time
 from pathlib import Path
 from .models import Problem, GameError
+from .challenge import policy as challenge_policy,abandonment_penalty,POLICY_VERSION
 
 SCHEMA = '''
 CREATE TABLE IF NOT EXISTS users(
@@ -62,10 +63,25 @@ CREATE TABLE IF NOT EXISTS late_submissions(
  feedback TEXT NOT NULL DEFAULT '',judge_model TEXT NOT NULL DEFAULT '',submitted_at REAL NOT NULL,
  FOREIGN KEY(platform_id,user_id) REFERENCES users(platform_id,user_id),UNIQUE(room_id,message_id));
 CREATE INDEX IF NOT EXISTS late_history ON late_submissions(round_id,user_id,late_id);
+CREATE TABLE IF NOT EXISTS judgment_appeals(
+ appeal_id INTEGER PRIMARY KEY, room_id TEXT NOT NULL, user_id TEXT NOT NULL, message_id TEXT NOT NULL,
+ round_id INTEGER NOT NULL REFERENCES room_rounds(round_id), reason TEXT NOT NULL,
+ problem_snapshot TEXT NOT NULL, transcript TEXT NOT NULL, created_at REAL NOT NULL,
+ UNIQUE(room_id,message_id));
 CREATE TABLE IF NOT EXISTS prepared_problems(
  room_id TEXT PRIMARY KEY REFERENCES rooms(room_id),token TEXT NOT NULL,signature TEXT NOT NULL,
  problem_id TEXT NOT NULL REFERENCES problems(problem_id),snapshot TEXT NOT NULL,images TEXT NOT NULL);
-PRAGMA user_version=5;
+CREATE TABLE IF NOT EXISTS round_challenges(
+ round_id INTEGER PRIMARY KEY REFERENCES room_rounds(round_id),
+ platform_id TEXT NOT NULL,user_id TEXT NOT NULL,rating_at_open INTEGER NOT NULL,
+ difficulty INTEGER NOT NULL,gap INTEGER NOT NULL,deadline REAL NOT NULL,
+ time_limit INTEGER NOT NULL,penalty INTEGER NOT NULL,policy_version TEXT NOT NULL,
+ state TEXT NOT NULL DEFAULT 'active' CHECK(state IN ('active','succeeded','failed')),
+ end_reason TEXT NOT NULL DEFAULT '',settled_at REAL,rating_before INTEGER,rating_after INTEGER,
+ charged INTEGER NOT NULL DEFAULT 0,
+ FOREIGN KEY(platform_id,user_id) REFERENCES users(platform_id,user_id));
+CREATE INDEX IF NOT EXISTS challenge_deadlines ON round_challenges(state,deadline);
+PRAGMA user_version=6;
 '''
 
 
@@ -99,7 +115,7 @@ class Database:
         def init(c):
             c.execute('PRAGMA journal_mode=WAL')
             version=c.execute('PRAGMA user_version').fetchone()[0]
-            if version>5: raise RuntimeError('数据库来自更新版本，拒绝降级写入')
+            if version>6: raise RuntimeError('数据库来自更新版本，拒绝降级写入')
             if version==1:
                 c.execute("ALTER TABLE room_rounds ADD COLUMN problem_snapshot TEXT NOT NULL DEFAULT ''")
                 c.execute('UPDATE room_rounds SET problem_snapshot=(SELECT payload FROM problems p WHERE p.problem_id=room_rounds.problem_id)')
@@ -183,8 +199,10 @@ class Database:
         return await self.run(lambda c: _dict(c.execute('''SELECT rr.* FROM room_rounds rr JOIN rooms r ON r.room_id=rr.room_id
           AND r.current_generation=rr.generation WHERE r.room_id=? AND r.current_problem_id IS NOT NULL''',(room_id,)).fetchone()))
 
-    async def start_round(self, who, problem_id, prepared_token=None):
+    async def start_round(self, who, problem_id, prepared_token=None, *, explicit_difficulty=False):
         def op(c):
+            now=time.time()
+            self._expire_challenges(c,now,who.room_id)
             r=c.execute('SELECT * FROM rooms WHERE room_id=?',(who.room_id,)).fetchone()
             prev=c.execute('SELECT * FROM room_rounds WHERE room_id=? AND generation=?',(who.room_id,r['current_generation'])).fetchone()
             if prev and prev['status']=='active': raise GameError('已有活动题，请先完成或 giveup。使用cur可查看当前题目与样例')
@@ -195,21 +213,83 @@ class Database:
             gen=r['current_generation']+1
             c.execute('UPDATE rooms SET current_problem_id=?,current_generation=?,updated_at=? WHERE room_id=?',(problem_id,gen,time.time(),who.room_id))
             snapshot=ready['snapshot'] if prepared_token is not None else c.execute('SELECT payload FROM problems WHERE problem_id=?',(problem_id,)).fetchone()[0]
-            cursor=c.execute("INSERT INTO room_rounds(room_id,problem_id,generation,status,started_at,problem_snapshot) VALUES(?,?,?,'active',?,?)",(who.room_id,problem_id,gen,time.time(),snapshot))
+            cursor=c.execute("INSERT INTO room_rounds(room_id,problem_id,generation,status,started_at,problem_snapshot) VALUES(?,?,?,'active',?,?)",(who.room_id,problem_id,gen,now,snapshot))
+            if explicit_difficulty:
+                rating=c.execute('SELECT rating FROM users WHERE platform_id=? AND user_id=?',(who.platform_id,who.user_id)).fetchone()[0]
+                difficulty=Problem.load(snapshot).normalized_rating
+                limits=challenge_policy(rating,difficulty)
+                if limits:
+                    seconds,penalty=limits
+                    c.execute('''INSERT INTO round_challenges(round_id,platform_id,user_id,rating_at_open,difficulty,gap,deadline,time_limit,penalty,policy_version)
+                      VALUES(?,?,?,?,?,?,?,?,?,?)''',(cursor.lastrowid,who.platform_id,who.user_id,rating,difficulty,difficulty-rating,now+seconds,seconds,penalty,POLICY_VERSION))
             if prepared_token is not None:c.execute('DELETE FROM prepared_problems WHERE room_id=? AND token=?',(who.room_id,prepared_token))
             return cursor.lastrowid
         return await self.run(op,True)
 
     async def giveup(self, room_id):
         def op(c):
+            now=time.time()
+            expired=self._expire_challenges(c,now,room_id)
+            if expired:return expired[0]
             r=c.execute('SELECT * FROM rooms WHERE room_id=?',(room_id,)).fetchone()
             if not r or not r['current_problem_id']: raise GameError('当前没有正在做的题。')
-            c.execute("UPDATE room_rounds SET status=CASE WHEN status='solved' THEN 'closed' ELSE 'given_up' END,finished_at=? WHERE room_id=? AND generation=?",(time.time(),room_id,r['current_generation']))
+            rr=c.execute('SELECT * FROM room_rounds WHERE room_id=? AND generation=?',(room_id,r['current_generation'])).fetchone()
+            settlement=self._settle_challenge(c,rr,now,'giveup')
+            c.execute("UPDATE room_rounds SET status=CASE WHEN status='solved' THEN 'closed' ELSE 'given_up' END,finished_at=? WHERE room_id=? AND generation=?",(now,room_id,r['current_generation']))
             c.execute('UPDATE rooms SET current_problem_id=NULL,current_generation=current_generation+1,updated_at=? WHERE room_id=?',(time.time(),room_id))
-        await self.run(op,True)
+            return settlement
+        return await self.run(op,True)
+
+    def _settle_challenge(self,c,round_,now,reason):
+        challenge=c.execute("SELECT * FROM round_challenges WHERE round_id=? AND state='active'",(round_['round_id'],)).fetchone()
+        if not challenge:return None
+        if round_['first_blood_user_id'] is not None:
+            c.execute("UPDATE round_challenges SET state='succeeded',end_reason='ac',settled_at=? WHERE round_id=?",(now,round_['round_id']))
+            return None
+        full=challenge['penalty']
+        penalty=full if reason=='timeout' else abandonment_penalty(full,now-(challenge['deadline']-challenge['time_limit']),challenge['time_limit'])
+        before=c.execute('SELECT rating FROM users WHERE platform_id=? AND user_id=?',(challenge['platform_id'],challenge['user_id'])).fetchone()[0]
+        after=max(0,before-penalty)
+        c.execute('UPDATE users SET rating=? WHERE platform_id=? AND user_id=?',(after,challenge['platform_id'],challenge['user_id']))
+        c.execute("UPDATE round_challenges SET state='failed',end_reason=?,settled_at=?,rating_before=?,rating_after=?,charged=? WHERE round_id=?",
+                  (reason,now,before,after,before-after,round_['round_id']))
+        return {'round_id':round_['round_id'],'room_id':round_['room_id'],'user_id':challenge['user_id'],'penalty':before-after,'rating':after,'reason':reason}
+
+    def _expire_challenges(self,c,now,room_id=None):
+        sql="SELECT rr.* FROM round_challenges ch JOIN room_rounds rr ON rr.round_id=ch.round_id WHERE ch.state='active' AND ch.deadline<=?"
+        params=(now,)
+        if room_id is not None:sql+=' AND rr.room_id=?';params+=(room_id,)
+        expired=[]
+        for row in c.execute(sql+' ORDER BY ch.deadline,ch.round_id',params).fetchall():
+            settled=self._settle_challenge(c,row,now,'timeout')
+            if settled:
+                c.execute("UPDATE room_rounds SET status='given_up',finished_at=? WHERE round_id=?",(now,row['round_id']))
+                c.execute('''UPDATE rooms SET current_problem_id=NULL,current_generation=current_generation+1,updated_at=?
+                  WHERE room_id=? AND current_generation=? AND current_problem_id IS NOT NULL''',(now,row['room_id'],row['generation']))
+                expired.append(settled)
+        return expired
+
+    async def expire_challenges(self,room_id=None):
+        # Avoid opening a write transaction when no deadline is due (incl. log).
+        now=time.time()
+        due=await self.run(lambda c:c.execute("SELECT 1 FROM round_challenges ch JOIN room_rounds rr ON rr.round_id=ch.round_id WHERE ch.state='active' AND ch.deadline<=?"+
+                   (' AND rr.room_id=?' if room_id is not None else '')+' LIMIT 1',(now,room_id) if room_id is not None else (now,)).fetchone())
+        if not due:return []
+        return await self.run(lambda c:self._expire_challenges(c,time.time(),room_id),True)
+
+    async def challenge(self,round_id):
+        return await self.run(lambda c:_dict(c.execute('SELECT * FROM round_challenges WHERE round_id=?',(round_id,)).fetchone()))
+
+    async def latest_challenge(self,room_id):
+        return await self.run(lambda c:_dict(c.execute('''SELECT ch.* FROM round_challenges ch WHERE ch.round_id=(
+          SELECT round_id FROM room_rounds WHERE room_id=? ORDER BY round_id DESC LIMIT 1)''',(room_id,)).fetchone()))
 
     async def reserve(self, who, round_, message_id, content):
         def op(c):
+            self._expire_challenges(c,time.time(),who.room_id)
+            current=c.execute('SELECT current_generation,current_problem_id FROM rooms WHERE room_id=?',(who.room_id,)).fetchone()
+            if not current or current['current_generation']!=round_['generation'] or not current['current_problem_id']:
+                raise GameError('本轮已结束或超时，请先 new 抽下一题。')
             old=c.execute('SELECT * FROM submissions WHERE room_id=? AND message_id=?',(who.room_id,message_id)).fetchone()
             if old: return dict(old),False
             late=c.execute('SELECT 1 FROM late_submissions WHERE room_id=? AND message_id=?',(who.room_id,message_id)).fetchone()
@@ -220,13 +300,37 @@ class Database:
         return await self.run(op,True)
 
     async def history(self, round_id, user_id):
-        return await self.run(lambda c:[dict(r) for r in c.execute("SELECT content,verdict FROM submissions WHERE round_id=? AND user_id=? AND verdict NOT IN ('PENDING','STALE') ORDER BY submission_id",(round_id,user_id))])
+        return await self.run(lambda c:[dict(r) for r in c.execute("SELECT content,verdict,feedback FROM submissions WHERE round_id=? AND user_id=? AND verdict NOT IN ('PENDING','STALE') ORDER BY submission_id",(round_id,user_id))])
+
+    async def appeal(self, who, message_id, reason):
+        def save(c):
+            duplicate = c.execute('SELECT appeal_id FROM judgment_appeals WHERE room_id=? AND message_id=?',
+                                  (who.room_id, message_id)).fetchone()
+            if duplicate:
+                return duplicate[0]
+            query = """SELECT round_id,content,verdict,feedback,judge_model,submitted_at,submission_id AS id,0 AS late
+                       FROM submissions WHERE room_id=? AND user_id=? AND verdict IN ('AC','WA','UNCERTAIN')
+                       UNION ALL SELECT round_id,content,verdict,feedback,judge_model,submitted_at,late_id,1
+                       FROM late_submissions WHERE room_id=? AND user_id=? AND verdict IN ('AC','WA','UNCERTAIN')"""
+            scope = (who.room_id, who.user_id) * 2
+            last = c.execute('SELECT round_id FROM (' + query + ') ORDER BY submitted_at DESC,late DESC,id DESC LIMIT 1', scope).fetchone()
+            if not last:
+                raise GameError('本房间还没有你可以申诉的判定。')
+            snapshot = c.execute('SELECT problem_snapshot FROM room_rounds WHERE round_id=?', (last[0],)).fetchone()[0]
+            turns = [dict(row) for row in c.execute('SELECT * FROM (' + query + ') WHERE round_id=? ORDER BY submitted_at,late,id', (*scope,last[0]))]
+            return c.execute("""INSERT INTO judgment_appeals(room_id,user_id,message_id,round_id,reason,
+                                problem_snapshot,transcript,created_at) VALUES(?,?,?,?,?,?,?,?)""",
+                             (who.room_id, who.user_id, message_id, last[0], reason, snapshot,
+                              json.dumps(turns, ensure_ascii=False), time.time())).lastrowid
+        return await self.run(save, True)
 
     async def latest_judged(self,round_id,user_id):
         return await self.run(lambda c:_dict(c.execute("SELECT content,verdict,feedback,judge_model FROM submissions WHERE round_id=? AND user_id=? AND verdict NOT IN ('PENDING','STALE') ORDER BY submission_id DESC LIMIT 1",(round_id,user_id)).fetchone()))
 
     async def finish(self, who, round_, sid, judgment, model, rating):
         def op(c):
+            now=time.time()
+            self._expire_challenges(c,now,who.room_id)
             sub=c.execute('SELECT * FROM submissions WHERE submission_id=?',(sid,)).fetchone()
             if sub['verdict']!='PENDING': return {'duplicate':True,'feedback':sub['feedback']}
             r=c.execute('SELECT * FROM rooms WHERE room_id=?',(who.room_id,)).fetchone()
@@ -238,6 +342,7 @@ class Database:
             user=c.execute('SELECT * FROM users WHERE platform_id=? AND user_id=?',(who.platform_id,who.user_id)).fetchone()
             before=after=user['rating']; scored=False
             if verdict=='AC':
+                c.execute("UPDATE round_challenges SET state='succeeded',end_reason='ac',settled_at=? WHERE round_id=? AND state='active'",(now,rr['round_id']))
                 previous=c.execute('SELECT 1 FROM solves WHERE platform_id=? AND user_id=? AND problem_id=? AND scored=1',(who.platform_id,who.user_id,rr['problem_id'])).fetchone()
                 already=c.execute('SELECT 1 FROM solves WHERE round_id=? AND user_id=?',(rr['round_id'],who.user_id)).fetchone()
                 # 首个 AC 占用首杀，即使该用户历史已做过该题，也不把首杀转给后来者。
@@ -277,9 +382,9 @@ class Database:
         return await self.run(op,True)
 
     async def late_history(self,round_id,user_id):
-        return await self.run(lambda c:[dict(r) for r in c.execute("""SELECT content,verdict FROM (
-          SELECT content,verdict,submitted_at,0 AS source,submission_id AS id FROM submissions WHERE round_id=? AND user_id=?
-          UNION ALL SELECT content,verdict,submitted_at,1 AS source,late_id AS id FROM late_submissions WHERE round_id=? AND user_id=?)
+        return await self.run(lambda c:[dict(r) for r in c.execute("""SELECT content,verdict,feedback FROM (
+          SELECT content,verdict,feedback,submitted_at,0 AS source,submission_id AS id FROM submissions WHERE round_id=? AND user_id=?
+          UNION ALL SELECT content,verdict,feedback,submitted_at,1 AS source,late_id AS id FROM late_submissions WHERE round_id=? AND user_id=?)
           WHERE verdict NOT IN ('PENDING','STALE') ORDER BY submitted_at,source,id""",(round_id,user_id,round_id,user_id))])
 
     async def finish_late(self,who,target,sid,j,model):
@@ -308,6 +413,46 @@ class Database:
           WHERE m.room_id=? AND EXISTS(SELECT 1 FROM solves s WHERE s.room_id=m.room_id AND s.user_id=m.user_id AND s.scored=1)
           ORDER BY u.rating DESC,u.scored_solve_count DESC,u.user_id''',(room_id,))])
 
+    async def accepted_log(self, who, page=1, page_size=20):
+        """Read this user's AC problems across rooms on the same platform.
+
+        Submissions retain practice AC even when record_practice is disabled.
+        Solves also cover historical records whose submission is unavailable.
+        Only return the latest accepted round's public problem metadata.
+        page_size=None returns all distinct problems in the same read snapshot.
+        """
+        if page < 1 or (page_size is not None and page_size < 1):
+            raise ValueError('page and page_size must be positive')
+        history = '''WITH accepted AS (
+          SELECT rr.problem_id,rr.round_id,s.submitted_at AS accepted_at
+          FROM submissions s JOIN room_rounds rr ON rr.round_id=s.round_id AND rr.room_id=s.room_id
+          WHERE s.platform_id=? AND s.user_id=? AND s.verdict='AC'
+          UNION ALL
+          SELECT rr.problem_id,rr.round_id,s.submitted_at
+          FROM late_submissions s JOIN room_rounds rr ON rr.round_id=s.round_id AND rr.room_id=s.room_id
+          WHERE s.platform_id=? AND s.user_id=? AND s.verdict='AC'
+          UNION ALL
+          SELECT s.problem_id,s.round_id,s.created_at FROM solves s
+          WHERE s.platform_id=? AND s.user_id=?
+        ), ranked AS (
+          SELECT *,ROW_NUMBER() OVER (
+            PARTITION BY problem_id ORDER BY accepted_at DESC,round_id DESC
+          ) AS position FROM accepted
+        ), unique_ac AS (SELECT * FROM ranked WHERE position=1) '''
+        params=(who.platform_id,who.user_id)*3
+        def op(c):
+            # Keep count and page in the same read snapshot during concurrent AC.
+            c.execute('BEGIN')
+            total=c.execute(history+'SELECT COUNT(*) FROM unique_ac',params).fetchone()[0]
+            rows=c.execute(history+'''SELECT a.problem_id,a.accepted_at,
+              json_extract(rr.problem_snapshot,'$.title') AS title,
+              json_extract(rr.problem_snapshot,'$.normalized_rating') AS difficulty
+              FROM unique_ac a JOIN room_rounds rr ON rr.round_id=a.round_id
+              ORDER BY a.accepted_at DESC,a.problem_id LIMIT ? OFFSET ?''',
+              params+((-1,0) if page_size is None else (page_size,(page-1)*page_size))).fetchall()
+            return total,[dict(row) for row in rows]
+        return await self.run(op)
+
     async def refresh_member_names(self, room_id, members):
         def op(c):
             for user_id,name in members:
@@ -318,7 +463,20 @@ class Database:
     async def recalculate(self, strategy):
         def op(c):
             c.execute('UPDATE users SET rating=1200,scored_solve_count=0,rating_version=?',(self.config.rating_version,))
-            for s in c.execute('SELECT * FROM solves WHERE scored=1 ORDER BY solve_id').fetchall():
+            events=c.execute('''SELECT created_at AS event_time,0 AS kind,solve_id AS id FROM solves WHERE scored=1
+              UNION ALL SELECT settled_at,1,round_id FROM round_challenges WHERE state='failed'
+              ORDER BY event_time,kind,id''').fetchall()
+            for event in events:
+                if event['kind']==1:
+                    penalty=c.execute('SELECT * FROM round_challenges WHERE round_id=?',(event['id'],)).fetchone()
+                    user=c.execute('SELECT rating FROM users WHERE platform_id=? AND user_id=?',(penalty['platform_id'],penalty['user_id'])).fetchone()
+                    # Reproduce the original assessed amount, capped at balance.
+                    amount=penalty['penalty'] if penalty['end_reason']=='timeout' else abandonment_penalty(penalty['penalty'],penalty['settled_at']-(penalty['deadline']-penalty['time_limit']),penalty['time_limit'])
+                    after=max(0,user['rating']-amount)
+                    c.execute('UPDATE users SET rating=? WHERE platform_id=? AND user_id=?',(after,penalty['platform_id'],penalty['user_id']))
+                    c.execute('UPDATE round_challenges SET rating_before=?,rating_after=?,charged=? WHERE round_id=?',(user['rating'],after,user['rating']-after,penalty['round_id']))
+                    continue
+                s=c.execute('SELECT * FROM solves WHERE solve_id=?',(event['id'],)).fetchone()
                 u=c.execute('SELECT * FROM users WHERE platform_id=? AND user_id=?',(s['platform_id'],s['user_id'])).fetchone()
                 after=strategy.next(u['rating'],u['scored_solve_count'],s['difficulty'])
                 c.execute('UPDATE solves SET rating_before=?,rating_after=?,rating_version=? WHERE solve_id=?',(u['rating'],after,self.config.rating_version,s['solve_id']))

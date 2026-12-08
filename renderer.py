@@ -1,3 +1,4 @@
+from contextlib import ExitStack
 import asyncio
 import base64
 import io
@@ -14,6 +15,7 @@ from .statement_layout import quick_statement,statement_blocks,FENCED_CODE
 
 ROOT=Path(__file__).parent
 STATEMENT_RENDER_SCHEMA='literal-code-v1'
+CJK_FONT_URL='https://kouhu-assets.invalid/cjk-font'
 
 
 def valid_image(path):
@@ -66,8 +68,7 @@ class Renderer:
         katex_css,katex_js,auto=self._assets()
         css=(ROOT/'templates'/('compact.css' if self.c.compact_layout else 'paper.css')).read_text('utf-8')
         if self.c.font_path:
-            data=base64.b64encode(Path(self.c.font_path).read_bytes()).decode()
-            css+="@font-face{font-family:KouhuCJK;src:url(data:font/ttf;base64,"+data+")}body{font-family:KouhuCJK,'Microsoft YaHei',sans-serif}"
+            css+="@font-face{font-family:KouhuCJK;src:url("+CJK_FONT_URL+")}body{font-family:KouhuCJK,'Microsoft YaHei',sans-serif}"
         # CF 的 $$$ 是行内公式分隔符，统一为 KaTeX auto-render 格式。
         p=json.loads(json.dumps(p,ensure_ascii=False))
         if p.get('platform')=='cf':
@@ -133,8 +134,8 @@ class Renderer:
         key=digest([p,self.c.render_version,self.c.compact_layout,self.c.font_path,self.c.image_page_height])
         browser=await self._browser()
         page=await browser.new_page(viewport={'width':980,'height':1},device_scale_factor=1)
-        # 页面完全自包含，题面内任何远程资源均不可加载。
-        await page.route('**/*',lambda route:route.abort())
+        # Only our configured local font can load; all network resources are blocked.
+        await page.route('**/*',self._local_asset)
         files=[]
         try:
             for samples_page in (False,True):
@@ -149,7 +150,8 @@ class Renderer:
                 if await page.evaluate('document.documentElement.scrollWidth')>980:raise RenderContentError('题面存在超宽公式，需维护者调整换行。')
                 blob=await page.screenshot(full_page=True,type='png',animations='disabled')
                 stem=f'{key}-'+('samples' if samples_page else 'statement')
-                await asyncio.to_thread(atomic_write,self.cache_dir/(stem+'.html'),html)
+                # HTML embeds full fonts and is needed only in browser memory.
+                # Persist PNGs and their manifest, never a duplicate HTML per page.
                 out=await asyncio.to_thread(self._save_pages,blob,stem)
                 files.extend(out)
         finally:
@@ -159,6 +161,13 @@ class Renderer:
         if not all(valid_image(f) for f in files):raise GameError('图片校验失败，请管理员检查字体与浏览器。')
         await asyncio.to_thread(atomic_write,manifest,json.dumps(files))
         return files
+
+    async def _local_asset(self,route):
+        if self.c.font_path and route.request.url==CJK_FONT_URL:
+            await route.fulfill(path=str(Path(self.c.font_path).resolve()),
+                                content_type='font/ttf',headers={'Access-Control-Allow-Origin':'*'})
+        else:
+            await route.abort()
 
     def _save_pages(self,blob,stem):
         im=Image.open(io.BytesIO(blob)).convert('RGB');files=[];top=0;limit=max(1000,self.c.image_page_height)
@@ -196,6 +205,9 @@ class Renderer:
 
 
 
+from .rank_names import draw_name
+
+
 class RankRenderer:
     def __init__(self, config, cache_dir, fetcher=None):
         self.c,self.dir,self.fetcher=config,Path(cache_dir),fetcher
@@ -228,7 +240,7 @@ class RankRenderer:
         async with self.lock:
             avatars=await asyncio.gather(*(self._avatar(r['user_id']) for r in rows))
             import hashlib
-            key=digest([room_id,rows,[(str(p),hashlib.sha256(p.read_bytes()).hexdigest()) if p else None for p in avatars],self.c.render_version,self.c.font_path])
+            key=digest(["rank-fonts-v3",room_id,rows,[(str(p),hashlib.sha256(p.read_bytes()).hexdigest()) if p else None for p in avatars],self.c.render_version,self.c.font_path])
             manifests=self.dir/(key+'.json')
             if manifests.exists():
                 paths=json.loads(manifests.read_text('utf-8'))
@@ -251,9 +263,27 @@ class RankRenderer:
                 else:d.ellipse((85,y,157,y+72),fill='#dce5dd')
                 name=r['room_name'] or r['display_name'] or r['user_id']
                 font=self.font(25)
-                while len(name)>1 and d.textlength(name,font=font)>350:name=name[:-2]+'…'
-                d.text((180,y+18),name,font=font,fill='#29382f');d.text((620,y+18),str(r['scored_solve_count']),font=font,fill='#29382f')
+                draw_name(im,(180,y+21),name,font)
+                d.text((620,y+18),str(r['scored_solve_count']),font=font,fill='#29382f')
                 d.text((775,y+18),str(r['rating']),font=self.font(29),fill='#2F5D50')
             if not rows:d.text((40,132),'暂无计分通过的玩家',font=self.font(23),fill='#667368')
             path=self.dir/f'rank-{key}-{start//50}.png';im.save(path);paths.append(str(path.resolve()))
         return paths
+
+
+def combine_qq_pages(paths, output):
+    """Combine short image sets for the QQ official single-media payload."""
+    with ExitStack() as stack:
+        pages = [stack.enter_context(Image.open(path)) for path in paths]
+        width = pages[0].width
+        gap = 16
+        height = sum(page.height for page in pages) + gap * (len(pages) - 1)
+        if height > 4096 or any(page.width != width for page in pages):
+            return False
+        with Image.new("RGB", (width, height), "#e5e7eb") as combined:
+            y = 0
+            for page in pages:
+                combined.paste(page, (0, y))
+                y += page.height + gap
+            combined.save(output, format="PNG")
+        return Path(output).stat().st_size <= 4 * 1024 * 1024

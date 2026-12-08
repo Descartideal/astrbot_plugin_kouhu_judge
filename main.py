@@ -1,10 +1,11 @@
 from pathlib import Path
+from tempfile import TemporaryDirectory
 import asyncio
 from dataclasses import replace
 from astrbot.api import AstrBotConfig,logger
 from astrbot.api.event import filter,AstrMessageEvent
 from astrbot.api.star import Context,Star,StarTools
-from astrbot.api.message_components import At
+from astrbot.api.message_components import At,Node,Nodes
 from .config import Config
 from .models import Identity,GameError
 from .commands import parse,clean_message
@@ -16,7 +17,7 @@ from .editorial_service import EditorialService
 from .problem_service import ProblemService
 from .translation_service import TranslationService
 from .original_service import OriginalStatementService
-from .renderer import Renderer,RankRenderer
+from .renderer import Renderer,RankRenderer,combine_qq_pages
 from .llm import LLMClient,LLMFailure,LocalOnlyClient
 from .judge_service import JudgeService
 from .room_service import RoomService
@@ -61,6 +62,7 @@ class KouhuJudgePlugin(Star):
         self.game.preparation=self.preparation
         self.game.original_renderer=self.original_renderer
         self.active_rooms=set()
+        self.challenge_task=None
         KouhuScopeFilter.owner=self
 
     async def initialize(self):
@@ -70,6 +72,15 @@ class KouhuJudgePlugin(Star):
         self.preparation.start()
         if self.c.background_download and self.download_task is None:
             self.download_task=asyncio.create_task(self.downloader.run())
+        if self.challenge_task is None or self.challenge_task.done():
+            self.challenge_task=asyncio.create_task(self.watch_challenges())
+
+    async def watch_challenges(self):
+        while True:
+            try:await self.db.expire_challenges()
+            except asyncio.CancelledError:raise
+            except Exception as e:logger.error('口胡限时挑战结算失败，错误类型：'+type(e).__name__)
+            await asyncio.sleep(15)
 
     async def generate(self,system,prompt,provider,umo,*,reasoning_effort=None):
         if self.c.api_key.strip():
@@ -140,11 +151,29 @@ class KouhuJudgePlugin(Star):
                 if await self.db.current(who.room_id):self.active_rooms.add(who.room_id)
                 else:self.active_rooms.discard(who.room_id)
             if response.images:
+                if event.get_platform_name() == "qq_official" and len(response.images) > 1:
+                    with TemporaryDirectory(prefix="kouhu-qq-") as scratch:
+                        combined = Path(scratch) / "statement-and-samples.png"
+                        try:
+                            fits = await asyncio.to_thread(combine_qq_pages, response.images, combined)
+                        except (OSError, ValueError):
+                            fits = False
+                        if fits:
+                            chain = event.image_result(str(combined)).chain
+                            if response.text:
+                                chain.extend(event.plain_result(response.text).chain)
+                            await event.send(event.chain_result(chain))
+                            return
                 chain=[]
                 for path in response.images:chain.extend(event.image_result(path).chain)
                 if response.text:chain.extend(event.plain_result(response.text).chain)
                 await event.send(event.chain_result(chain))
-            elif response.text:await event.send(event.plain_result(response.text))
+            elif response.text:
+                if event.get_platform_name() == 'aiocqhttp' and cmd is not None and cmd.name=='log' and response.text.startswith('你的 AC 记录'):
+                    node=Node(uin=str(event.get_self_id()),name='口胡判题 · AC 记录',
+                              content=event.plain_result(response.text).chain)
+                    await event.send(event.chain_result([Nodes([node])]))
+                else:await event.send(event.plain_result(response.text))
         except GameError as e:
             event.should_call_llm(False);event.stop_event()
             await event.send(event.plain_result(str(e)))
@@ -156,6 +185,10 @@ class KouhuJudgePlugin(Star):
 
     async def terminate(self):
         if KouhuScopeFilter.owner is self:KouhuScopeFilter.owner=None
+        if self.challenge_task:
+            self.challenge_task.cancel()
+            await asyncio.gather(self.challenge_task,return_exceptions=True)
+            self.challenge_task=None
         if self.download_task:
             self.download_task.cancel()
             try:await self.download_task

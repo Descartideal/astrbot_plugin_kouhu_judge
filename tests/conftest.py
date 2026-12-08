@@ -43,7 +43,7 @@ class MockLLM:
         if 'verdict' in system:
             combined=' '.join(s['content'] for s in payload['history'])+' '+payload['current_submission']
             ok='sum each a_i' in combined and 'O(n)' in combined
-            j=Judgment('AC' if ok else 'WA',0.99,ok,ok,ok,feedback='OK' if ok else 'do not leak official solution')
+            j=Judgment('AC' if ok else 'WA',0.99,ok,ok,ok,logical_errors=[] if ok else ['当前算法对所有输入输出同一数值，与题目要求的数组和矛盾。'],feedback='OK' if ok else 'do not leak official solution')
             return json.dumps(asdict(j))
         if 'fields' in payload:return json.dumps({'fields':payload['fields']})
         return json.dumps({'scope':'statement' if payload.get('active') else 'general','reply':'这是题目定义的含义。'})
